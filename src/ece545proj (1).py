@@ -628,3 +628,315 @@ demo = gr.Interface(
 
 # Generates a clickable public link you can open full-screen during your presentation
 demo.launch(share=True)
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from torch.utils.data import DataLoader
+import matplotlib.pyplot as plt
+import os
+import random
+
+# -------------------------------------------------------------------------
+# 1. U-Net Generator (64x64 -> 64x64)
+# -------------------------------------------------------------------------
+class DoubleConv(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True)
+        )
+    def forward(self, x):
+        return self.conv(x)
+
+class UNetGenerator(nn.Module):
+    def __init__(self, in_channels=3, out_channels=3):
+        super().__init__()
+        self.inc = DoubleConv(in_channels, 64)
+        self.down1 = nn.Sequential(nn.MaxPool2d(2), DoubleConv(64, 128))
+        self.down2 = nn.Sequential(nn.MaxPool2d(2), DoubleConv(128, 256))
+        self.down3 = nn.Sequential(nn.MaxPool2d(2), DoubleConv(256, 512))
+
+        self.up1 = nn.ConvTranspose2d(512, 256, 2, stride=2)
+        self.conv1 = DoubleConv(512, 256)
+
+        self.up2 = nn.ConvTranspose2d(256, 128, 2, stride=2)
+        self.conv2 = DoubleConv(256, 128)
+
+        self.up3 = nn.ConvTranspose2d(128, 64, 2, stride=2)
+        self.conv3 = DoubleConv(128, 64)
+
+        self.outc = nn.Sequential(
+            nn.Conv2d(64, out_channels, 1),
+            nn.Sigmoid()  # Restrict output strictly to [0, 1] matching classifier inputs
+        )
+
+    def forward(self, x):
+        x1 = self.inc(x)         # 64 x 64 x 64
+        x2 = self.down1(x1)      # 128 x 32 x 32
+        x3 = self.down2(x2)      # 256 x 16 x 16
+        x4 = self.down3(x3)      # 512 x 8 x 8
+
+        u1 = self.up1(x4)
+        u1 = torch.cat([u1, x3], dim=1)
+        u1 = self.conv1(u1)
+
+        u2 = self.up2(u1)
+        u2 = torch.cat([u2, x2], dim=1)
+        u2 = self.conv2(u2)
+
+        u3 = self.up3(u2)
+        u3 = torch.cat([u3, x1], dim=1)
+        u3 = self.conv3(u3)
+
+        return self.outc(u3)
+
+# -------------------------------------------------------------------------
+# 2. PatchGAN Discriminator
+# -------------------------------------------------------------------------
+class Discriminator(nn.Module):
+    def __init__(self, in_channels=6): # Inputs: cat(corrupted, real/fake)
+        super().__init__()
+        def block(in_f, out_f, normalize=True):
+            layers = [nn.Conv2d(in_f, out_f, 4, stride=2, padding=1)]
+            if normalize:
+                layers.append(nn.BatchNorm2d(out_f))
+            layers.append(nn.LeakyReLU(0.2, inplace=True))
+            return nn.Sequential(*layers)
+
+        self.model = nn.Sequential(
+            block(in_channels, 64, normalize=False), # 32x32
+            block(64, 128),                          # 16x16
+            block(128, 256),                         # 8x8
+            nn.Conv2d(256, 1, 4, padding=1)          # Patch output grid
+        )
+
+    def forward(self, x, condition):
+        # PatchGAN conditioning
+        return self.model(torch.cat([x, condition], dim=1))
+
+print("Purification GAN models defined successfully!")
+
+# 1. Safely load adv_patch.pt (handles both dict and raw tensor formats) for Cell 3 & 4
+adv_patch_path = os.path.join(SAVE_DIR, 'adv_patch.pt')
+raw_patch = torch.load(adv_patch_path, map_location=device)
+
+if isinstance(raw_patch, dict):
+    print("adv_patch.pt keys:", list(raw_patch.keys()))
+    trained_patch = next(v for v in raw_patch.values() if isinstance(v, torch.Tensor)).to(device)
+else:
+    trained_patch = raw_patch.to(device)
+
+if trained_patch.dim() == 4:
+    trained_patch = trained_patch.squeeze(0)
+
+print(f"Loaded trained_patch successfully with shape: {trained_patch.shape}")
+
+# 2. Degradation function (trains on random patches + noise so evaluation on trained_patch is unseen)
+def degrade_batch(clean_images):
+    """
+    Randomly applies an unseen random 18x18 high-contrast patch (50%),
+    global adversarial-style noise (30%), or leaves clean (20%).
+    """
+    corrupted = clean_images.clone()
+    batch_size = clean_images.size(0)
+
+    for i in range(batch_size):
+        r = random.random()
+        if r < 0.50:  # Apply a random 18x18 colorful patch at a random sign position
+            y = random.randint(15, 44)
+            x = random.randint(15, 44)
+            rand_patch = torch.rand(3, 18, 18, device=clean_images.device)
+            corrupted[i, :, y:y+18, x:x+18] = rand_patch
+        elif r < 0.80:  # Apply global noise
+            eps = random.uniform(2/255, 16/255)
+            noise = (torch.rand_like(clean_images[i]) * 2 - 1) * eps
+            corrupted[i] = torch.clamp(corrupted[i] + noise, 0.0, 1.0)
+    return corrupted
+
+# 3. Initialize Models & Optimizers
+netG = UNetGenerator().to(device)
+netD = Discriminator().to(device)
+
+criterion_GAN = nn.BCEWithLogitsLoss()
+criterion_L1 = nn.L1Loss()
+
+optimizer_G = optim.Adam(netG.parameters(), lr=2e-4, betas=(0.5, 0.999))
+optimizer_D = optim.Adam(netD.parameters(), lr=2e-4, betas=(0.5, 0.999))
+
+lambda_L1 = 100.0
+num_epochs = 5
+
+print("Starting Purification GAN training (5 epochs)...")
+for epoch in range(num_epochs):
+    netG.train()
+    netD.train()
+
+    running_loss_G = 0.0
+    running_loss_D = 0.0
+
+    for batch_idx, (clean_imgs, _) in enumerate(train_loader):
+        clean_imgs = clean_imgs.to(device)
+        corrupted_imgs = degrade_batch(clean_imgs)
+
+        # Train Discriminator
+        optimizer_D.zero_grad()
+        pred_real = netD(clean_imgs, corrupted_imgs)
+        loss_D_real = criterion_GAN(pred_real, torch.ones_like(pred_real))
+
+        fake_imgs = netG(corrupted_imgs)
+        pred_fake = netD(fake_imgs.detach(), corrupted_imgs)
+        loss_D_fake = criterion_GAN(pred_fake, torch.zeros_like(pred_fake))
+
+        loss_D = (loss_D_real + loss_D_fake) * 0.5
+        loss_D.backward()
+        optimizer_D.step()
+
+        # Train Generator
+        optimizer_G.zero_grad()
+        pred_fake_G = netD(fake_imgs, corrupted_imgs)
+        loss_GAN = criterion_GAN(pred_fake_G, torch.ones_like(pred_fake_G))
+        loss_L1 = criterion_L1(fake_imgs, clean_imgs)
+
+        loss_G = loss_GAN + lambda_L1 * loss_L1
+        loss_G.backward()
+        optimizer_G.step()
+
+        running_loss_G += loss_G.item()
+        running_loss_D += loss_D.item()
+
+    print(f"Epoch [{epoch+1}/{num_epochs}] | Loss G: {running_loss_G/len(train_loader):.4f} | Loss D: {running_loss_D/len(train_loader):.4f}")
+
+# 4. Save the trained generator
+gan_path = os.path.join(SAVE_DIR, 'purifier_gan.pth')
+torch.save(netG.state_dict(), gan_path)
+print(f"Purifier GAN model saved to {gan_path}!")
+
+# 5. Quick visual preview
+netG.eval()
+with torch.no_grad():
+    sample_clean = clean_imgs[:4]
+    sample_corr = corrupted_imgs[:4]
+    sample_purified = netG(sample_corr)
+
+    fig, axes = plt.subplots(3, 4, figsize=(10, 7))
+    for j in range(4):
+        axes[0, j].imshow(sample_clean[j].cpu().permute(1, 2, 0).numpy())
+        axes[0, j].set_title("Clean Sign")
+        axes[0, j].axis('off')
+
+        axes[1, j].imshow(sample_corr[j].cpu().permute(1, 2, 0).numpy())
+        axes[1, j].set_title("Corrupted")
+        axes[1, j].axis('off')
+
+        axes[2, j].imshow(sample_purified[j].cpu().permute(1, 2, 0).numpy())
+        axes[2, j].set_title("GAN Purified")
+        axes[2, j].axis('off')
+    plt.tight_layout()
+    plt.show()
+
+import torchattacks
+
+# Load baseline_model from Drive
+baseline_model = models.resnet18(weights=None)
+baseline_model.fc = nn.Linear(baseline_model.fc.in_features, 43)
+baseline_model.load_state_dict(torch.load(os.path.join(SAVE_DIR, 'baseline_model.pth'), map_location=device))
+baseline_model = baseline_model.to(device).eval()
+
+# Collect 200 unseen Stop Signs (Class 14)
+test_stops = []
+for img, label in test_loader.dataset:
+    if label == 14:
+        test_stops.append((img, label))
+        if len(test_stops) == 200:
+            break
+
+netG.eval()
+baseline_model.eval()
+
+# 1. Test on Universal Sticker (200 unseen Stop Signs)
+sticker_correct = 0
+total_stops = len(test_stops)
+
+with torch.no_grad():
+    for img, _ in test_stops:
+        img_device = img.unsqueeze(0).to(device)
+
+        # Apply the universal sticker
+        stickered_img = img_device.clone()
+        stickered_img[0, :, 38:56, 23:41] = trained_patch
+
+        # Purify with GAN
+        purified_img = netG(stickered_img)
+
+        # Classify
+        pred = baseline_model(purified_img).argmax(dim=1).item()
+        if pred == 14: # Stop sign class
+            sticker_correct += 1
+
+gan_sticker_acc = (sticker_correct / total_stops) * 100
+print(f"Universal Sticker Accuracy after GAN Purification: {gan_sticker_acc:.2f}% (vs 0% Baseline, 3.5% Blur, 59% Adv Training)")
+
+# 2. Test on PGD Attack (200 test images)
+# Evaluates PGD noise (eps=8/255) through the GAN purifier
+pgd_correct = 0
+eval_subset_size = 200
+
+atk_pgd = torchattacks.PGD(baseline_model, eps=8/255, alpha=2/255, steps=10)
+
+with torch.no_grad():
+    count = 0
+    for imgs, labels in test_loader:
+        imgs, labels = imgs.to(device), labels.to(device)
+
+        # Generate PGD noise
+        baseline_model.train(False)
+        with torch.enable_grad():
+            perturbed_imgs = atk_pgd(imgs, labels)
+
+        # Purify and evaluate
+        purified_imgs = netG(perturbed_imgs)
+        preds = baseline_model(purified_imgs).argmax(dim=1)
+        pgd_correct += (preds == labels).sum().item()
+
+        count += imgs.size(0)
+        if count >= eval_subset_size:
+            break
+
+gan_pgd_acc = (pgd_correct / count) * 100
+print(f"PGD Attack (eps=8/255) Accuracy after GAN Purification: {gan_pgd_acc:.2f}%")
+
+# 3. Plot Comparison Chart
+methods = ['No Defense', 'Gaussian Blur', 'Adversarial Training', 'GAN Purification']
+sticker_scores = [0.0, 3.5, 59.0, gan_sticker_acc]
+pgd_scores = [8.0, 22.0, 43.0, gan_pgd_acc]
+
+x = range(len(methods))
+fig, ax = plt.subplots(figsize=(8, 5))
+bars1 = ax.bar([i - 0.2 for i in x], sticker_scores, width=0.4, label='Universal Sticker', color='#d62728')
+bars2 = ax.bar([i + 0.2 for i in x], pgd_scores, width=0.4, label='PGD Noise (eps=8/255)', color='#1f77b4')
+
+ax.set_ylabel('Accuracy (%)')
+ax.set_title('Novel Defense: GAN Purification vs Existing Defenses')
+ax.set_xticks(x)
+ax.set_xticklabels(methods)
+ax.set_ylim(0, 105)
+ax.legend()
+ax.grid(axis='y', linestyle='--', alpha=0.5)
+
+for bar in bars1:
+    yval = bar.get_height()
+    ax.text(bar.get_x() + bar.get_width()/2, yval + 1, f'{yval:.1f}%', ha='center', va='bottom', fontsize=9)
+for bar in bars2:
+    yval = bar.get_height()
+    ax.text(bar.get_x() + bar.get_width()/2, yval + 1, f'{yval:.1f}%', ha='center', va='bottom', fontsize=9)
+
+plt.tight_layout()
+plt.savefig(os.path.join(SAVE_DIR, 'gan_defense_comparison.png'), dpi=150)
+plt.show()
